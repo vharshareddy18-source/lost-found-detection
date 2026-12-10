@@ -515,6 +515,7 @@
       white-space: nowrap;
     }
     .badge-lost { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .badge-danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
     .badge-found { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
     .badge-potential { background: rgba(139, 92, 246, 0.18); color: #ddd6fe; border: 1px solid rgba(139, 92, 246, 0.4); }
     .badge-pending { background: rgba(245, 158, 11, 0.16); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.4); }
@@ -910,6 +911,16 @@
     .mb-1 { margin-bottom: 8px; }
     .mb-2 { margin-bottom: 16px; }
 
+    /* Respect users who prefer reduced motion */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+
     /* ==========================================================================
        6. RESPONSIVE BREAKPOINTS
        ========================================================================== */
@@ -1095,6 +1106,8 @@
         "Successfully Recovered"
       ];
 
+      const REVIEWER_ROLES = ["Admin", "Staff"];
+
       const DEFAULT_WEIGHTS = {
         category: 20,
         description: 25,
@@ -1102,6 +1115,26 @@
         location: 15,
         datetime: 10,
         characteristics: 10
+      };
+
+      const WEIGHT_KEYS = Object.keys(DEFAULT_WEIGHTS);
+
+      /**
+       * Tunable thresholds for the matching engine.
+       * Distances are in meters, durations in hours, scores in percent.
+       */
+      const THRESHOLDS = {
+        confidence: { high: 75, possible: 50 },
+        // [maxDistanceMeters, geoScore] ordered ascending
+        distanceTiers: [[60, 1.0], [250, 0.85], [600, 0.65], [1500, 0.38], [3500, 0.15]],
+        // [maxAbsHours, timeScore] ordered ascending
+        timeTiers: [[4, 1.0], [24, 0.88], [72, 0.68], [168, 0.42]],
+        timeFarScore: 0.15,
+        foundBeforeLostHours: -24,
+        foundBeforeLostScore: 0.1,
+        verificationAutoReview: 75,
+        verificationFlag: 35,
+        verificationMinMatch: 45
       };
 
       // Campus / Metro Landmark Coordinates (for accurate Haversine distance, SVG campus map, and Google Maps links)
@@ -1115,6 +1148,9 @@
         { id: "bus", name: "Main Campus Transit & Shuttle Hub", lat: 37.4241, lng: -122.1695, x: 280, y: 280 },
         { id: "desk", name: "Campus Security & Lost/Found Office", lat: 37.4252, lng: -122.1715, x: 220, y: 245 }
       ];
+
+      // Bounding box and canvas size used to convert between GPS and SVG map coordinates
+      const MAP_BOUNDS = { minLat: 37.4230, maxLat: 37.4320, minLng: -122.1765, maxLng: -122.1650, width: 540, height: 320 };
 
       const STOP_WORDS = new Set([
         "the", "a", "an", "and", "or", "with", "in", "on", "at", "near", "by", "to", "of",
@@ -1181,6 +1217,12 @@
       /* ======================================================================
          MODULE 1: SECURITY, CRYPTOGRAPHY & CORE UTILITIES
          ====================================================================== */
+
+      /**
+       * Escapes a value for safe interpolation into HTML text or attributes.
+       * @param {*} value
+       * @returns {string}
+       */
       function escapeHtml(value) {
         if (value === null || value === undefined) return "";
         return String(value)
@@ -1191,17 +1233,26 @@
           .replace(/'/g, "&#39;");
       }
 
+      /**
+       * Allows only raster/SVG data URLs and blocks scripts embedded in SVG.
+       * Never throws; returns "" for anything unsafe or malformed.
+       * @param {string} src
+       * @returns {string}
+       */
       function sanitizeImageSrc(src) {
-        if (!src || typeof src !== "string") return "";
+        if (typeof src !== "string") return "";
         const trimmed = src.trim();
-        if (/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);/i.test(trimmed)) {
-          // Guard against script tags inside SVG data URIs
-          if (/svg\+xml/i.test(trimmed) && /<script|on\w+=/i.test(decodeURIComponent(trimmed))) {
+        if (!/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml)[;,]/i.test(trimmed)) return "";
+        if (/svg\+xml/i.test(trimmed)) {
+          let decoded;
+          try {
+            decoded = decodeURIComponent(trimmed);
+          } catch {
             return "";
           }
-          return trimmed;
+          if (/<script|\son\w+\s*=/i.test(decoded)) return "";
         }
-        return "";
+        return trimmed;
       }
 
       // Pure-JS SHA-256 so password hashing works reliably even under file:// origins without WebCrypto
@@ -1292,6 +1343,14 @@
         return `${prefix}-${y}${m}${d}-${rand}`;
       }
 
+      /** Today's date as YYYY-MM-DD in the user's local timezone. */
+      function todayISO() {
+        const now = new Date();
+        const m = String(now.getMonth() + 1).padStart(2, "0");
+        const d = String(now.getDate()).padStart(2, "0");
+        return `${now.getFullYear()}-${m}-${d}`;
+      }
+
       function formatDate(dateStr, timeStr) {
         if (!dateStr) return "N/A";
         return timeStr ? `${dateStr} at ${timeStr}` : dateStr;
@@ -1331,6 +1390,10 @@
         }
       }
 
+      function isReviewer(user) {
+        return Boolean(user) && REVIEWER_ROLES.includes(user.role);
+      }
+
       /* ======================================================================
          MODULE 2: TOASTS & ACCESSIBLE MODAL HELPERS
          ====================================================================== */
@@ -1352,11 +1415,14 @@
         }, 4500);
       }
 
+      let lastFocusedBeforeModal = null;
+
       function openModal(title, htmlContent) {
         const backdrop = document.getElementById("app-modal-backdrop");
         const titleEl = document.getElementById("app-modal-title");
         const bodyEl = document.getElementById("app-modal-body");
         if (!backdrop || !titleEl || !bodyEl) return;
+        lastFocusedBeforeModal = document.activeElement;
         titleEl.textContent = title;
         bodyEl.innerHTML = htmlContent;
         backdrop.classList.add("open");
@@ -1366,7 +1432,13 @@
 
       function closeModal() {
         const backdrop = document.getElementById("app-modal-backdrop");
-        if (backdrop) backdrop.classList.remove("open");
+        if (!backdrop) return;
+        const wasOpen = backdrop.classList.contains("open");
+        backdrop.classList.remove("open");
+        if (wasOpen && lastFocusedBeforeModal && typeof lastFocusedBeforeModal.focus === "function") {
+          lastFocusedBeforeModal.focus({ preventScroll: true });
+        }
+        lastFocusedBeforeModal = null;
       }
 
       function showConfirmModal(title, message, onConfirm, confirmLabel = "Confirm", danger = true) {
@@ -1398,12 +1470,13 @@
           watch: `<rect x="84" y="20" width="32" height="120" rx="6" fill="#334155"/><circle cx="100" cy="80" r="28" fill="#0f172a" stroke="#e2e8f0" stroke-width="4"/><path d="M100 66v16l10 6" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/>`,
           jacket: `<path d="M62 40l22-10 16 14 16-14 22 10 18 36-18 12-10-18v62H72V70L62 88 44 76z" fill="#3730a3" stroke="#a5b4fc" stroke-width="3"/>`
         };
+        const safeBadge = escapeHtml(badgeText);
         const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 160" width="200" height="160">
           <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="${bg1}"/><stop offset="100%" stop-color="${bg2}"/></linearGradient></defs>
           <rect width="200" height="160" fill="url(#g)"/>
           ${icons[iconType] || icons.bag}
           <rect x="8" y="132" width="184" height="20" rx="5" fill="rgba(6,10,23,0.72)"/>
-          <text x="100" y="146" font-family="Arial,sans-serif" font-size="10" font-weight="bold" fill="#f8fafc" text-anchor="middle">${badgeText}</text>
+          <text x="100" y="146" font-family="Arial,sans-serif" font-size="10" font-weight="bold" fill="#f8fafc" text-anchor="middle">${safeBadge}</text>
         </svg>`;
         return "data:image/svg+xml;utf8," + encodeURIComponent(svg);
       }
@@ -2046,6 +2119,14 @@
         lastAiInsights: {}
       };
 
+      // Cache for the O(lost x found) match computation; invalidated whenever state is persisted
+      const matchCache = { key: "", value: null };
+
+      function invalidateMatchCache() {
+        matchCache.key = "";
+        matchCache.value = null;
+      }
+
       function loadState() {
         try {
           const raw = localStorage.getItem(STORAGE_KEY);
@@ -2063,6 +2144,7 @@
           if (!appState.agents || appState.agents.length !== 6) {
             appState.agents = createInitialSeedState().agents;
           }
+          invalidateMatchCache();
         } catch (err) {
           console.warn("Resetting corrupted storage state:", err);
           appState = createInitialSeedState();
@@ -2071,6 +2153,7 @@
       }
 
       function saveState() {
+        invalidateMatchCache();
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(appState));
           return true;
@@ -2085,9 +2168,25 @@
         return appState.users.find(u => u.id === appState.currentUserId) || null;
       }
 
+      /**
+       * Guard for privileged actions. Shows a toast and returns false when the
+       * current user is not Staff/Admin.
+       */
+      function requireReviewer() {
+        if (isReviewer(getCurrentUser())) return true;
+        showToast("Only signed-in Staff or Admin users can perform this action.", "danger");
+        return false;
+      }
+
       /* ======================================================================
          MODULE 5: INTELLIGENT MATCHING ENGINE (ALGORITHMIC + OPTIONAL GEMINI)
          ====================================================================== */
+
+      /**
+       * Lowercases, strips punctuation, applies synonyms and removes stop words.
+       * @param {string} text
+       * @returns {string[]}
+       */
       function tokenizeText(text) {
         if (!text) return [];
         return String(text)
@@ -2099,6 +2198,10 @@
           .filter(w => w.length > 1 && !STOP_WORDS.has(w));
       }
 
+      /**
+       * Blends Jaccard + overlap coefficient + a color-agreement bonus.
+       * @returns {{score:number, shared:string[]}} score in 0..1
+       */
       function computeTokenSimilarity(textA, textB) {
         const tokensA = tokenizeText(textA);
         const tokensB = tokenizeText(textB);
@@ -2125,6 +2228,7 @@
         return { score: combined, shared };
       }
 
+      /** Exact category = 1, related groups = partial credit, otherwise 0. */
       function computeCategorySimilarity(catA, catB) {
         if (!catA || !catB) return 0;
         if (catA === catB) return 1.0;
@@ -2135,6 +2239,7 @@
         return 0;
       }
 
+      /** Great-circle distance in meters, or null if any coordinate is invalid. */
       function haversineDistanceMeters(lat1, lng1, lat2, lng2) {
         if ([lat1, lng1, lat2, lng2].some(v => typeof v !== "number" || Number.isNaN(v))) {
           return null;
@@ -2148,23 +2253,34 @@
         return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
       }
 
+      /** Looks up the first tier whose limit is >= value; returns fallback if none. */
+      function scoreFromTiers(value, tiers, fallback) {
+        for (const [limit, score] of tiers) {
+          if (value <= limit) return score;
+        }
+        return fallback;
+      }
+
+      /**
+       * Scores spatial proximity from GPS (tiered) blended with location-name text similarity.
+       * @returns {{score:number, distanceMeters:number|null}}
+       */
       function computeLocationSimilarity(lost, found) {
         const distMeters = haversineDistanceMeters(lost.lat, lost.lng, found.lat, found.lng);
         const textSim = computeTokenSimilarity(lost.location, found.location).score;
         if (distMeters === null) {
           return { score: textSim, distanceMeters: null };
         }
-        let geoScore = 0;
-        if (distMeters <= 60) geoScore = 1.0;
-        else if (distMeters <= 250) geoScore = 0.85;
-        else if (distMeters <= 600) geoScore = 0.65;
-        else if (distMeters <= 1500) geoScore = 0.38;
-        else if (distMeters <= 3500) geoScore = 0.15;
-
+        const geoScore = scoreFromTiers(distMeters, THRESHOLDS.distanceTiers, 0);
         const blended = Math.min(1, Math.max(geoScore, 0.7 * geoScore + 0.3 * textSim));
         return { score: blended, distanceMeters: Math.round(distMeters) };
       }
 
+      /**
+       * Scores timeline plausibility. Found slightly after lost is expected;
+       * found long before lost is penalised.
+       * @returns {{score:number, hoursDelta:number|null}}
+       */
       function computeDateTimeSimilarity(lostDate, lostTime, foundDate, foundTime) {
         if (!lostDate || !foundDate) return { score: 0.4, hoursDelta: null };
         const tLost = new Date(`${lostDate}T${lostTime || "12:00"}`).getTime();
@@ -2172,28 +2288,28 @@
         if (Number.isNaN(tLost) || Number.isNaN(tFound)) return { score: 0.4, hoursDelta: null };
 
         const diffHours = (tFound - tLost) / (1000 * 60 * 60);
-        // Found slightly after lost is physically expected; found way before lost is penalized
-        if (diffHours < -24) return { score: 0.1, hoursDelta: Math.round(diffHours) };
-        const absH = Math.abs(diffHours);
-        if (absH <= 4) return { score: 1.0, hoursDelta: Math.round(diffHours) };
-        if (absH <= 24) return { score: 0.88, hoursDelta: Math.round(diffHours) };
-        if (absH <= 72) return { score: 0.68, hoursDelta: Math.round(diffHours) };
-        if (absH <= 168) return { score: 0.42, hoursDelta: Math.round(diffHours) };
-        return { score: 0.15, hoursDelta: Math.round(diffHours) };
+        const hoursDelta = Math.round(diffHours);
+        if (diffHours < THRESHOLDS.foundBeforeLostHours) {
+          return { score: THRESHOLDS.foundBeforeLostScore, hoursDelta };
+        }
+        const score = scoreFromTiers(Math.abs(diffHours), THRESHOLDS.timeTiers, THRESHOLDS.timeFarScore);
+        return { score, hoursDelta };
       }
 
+      /**
+       * Compares two image signatures (64-bit dHash Hamming similarity + RGB histogram cosine).
+       * @returns {{score:number|null, method:string}}
+       */
       function computeImageSignatureSimilarity(sigA, sigB) {
         if (!sigA || !sigB || !sigA.dhash || !sigB.dhash) {
           return { score: null, method: "Unavailable (no image signature)" };
         }
-        // Hamming similarity on 64-bit dHash
         let equalBits = 0;
         for (let i = 0; i < 64; i++) {
           if (sigA.dhash[i] === sigB.dhash[i]) equalBits++;
         }
         const hashSim = equalBits / 64;
 
-        // Cosine similarity on 12-bin RGB histogram
         let dot = 0, magA = 0, magB = 0;
         for (let i = 0; i < sigA.hist.length; i++) {
           dot += sigA.hist[i] * sigB.hist[i];
@@ -2205,17 +2321,27 @@
         return { score: combined, method: "Canvas 8x8 dHash + RGB Histogram" };
       }
 
+      /** Scales arbitrary non-negative weights so they sum to exactly 100. */
       function getNormalizedWeights(rawWeights = appState.weights) {
-        const keys = ["category", "description", "image", "location", "datetime", "characteristics"];
-        const total = keys.reduce((acc, k) => acc + Math.max(0, Number(rawWeights[k]) || 0), 0);
+        const total = WEIGHT_KEYS.reduce((acc, k) => acc + Math.max(0, Number(rawWeights[k]) || 0), 0);
         if (total <= 0) return { ...DEFAULT_WEIGHTS };
         const norm = {};
-        for (const k of keys) {
+        for (const k of WEIGHT_KEYS) {
           norm[k] = (Math.max(0, Number(rawWeights[k]) || 0) / total) * 100;
         }
         return norm;
       }
 
+      function classifyConfidence(percentage) {
+        if (percentage >= THRESHOLDS.confidence.high) return "High Potential Match";
+        if (percentage >= THRESHOLDS.confidence.possible) return "Possible Match";
+        return "Low Similarity";
+      }
+
+      /**
+       * Evaluates one lost/found pair across six weighted factors and explains the result.
+       * A high score only surfaces a candidate; it never proves ownership.
+       */
       function evaluatePairMatch(lost, found, customWeights = null) {
         const weights = getNormalizedWeights(customWeights || appState.weights);
 
@@ -2252,9 +2378,7 @@
         ) / 100;
 
         const matchPercentage = Math.round(weightedScore * 100);
-        let confidence = "Low Similarity";
-        if (matchPercentage >= 75) confidence = "High Potential Match";
-        else if (matchPercentage >= 50) confidence = "Possible Match";
+        const confidence = classifyConfidence(matchPercentage);
 
         const reasons = [];
         const differences = [];
@@ -2280,7 +2404,7 @@
         if (dtEval.hoursDelta !== null) {
           if (dtEval.hoursDelta >= 0 && dtEval.hoursDelta <= 48) {
             reasons.push(`Plausible timeline: found ${dtEval.hoursDelta}h after lost report`);
-          } else if (dtEval.hoursDelta < -24) {
+          } else if (dtEval.hoursDelta < THRESHOLDS.foundBeforeLostHours) {
             differences.push(`Timeline anomaly: found report predates lost time by ${Math.abs(dtEval.hoursDelta)}h`);
           } else {
             differences.push(`Time gap of ~${Math.abs(dtEval.hoursDelta)}h between reports`);
@@ -2327,7 +2451,7 @@
         };
       }
 
-      function computeAllMatches(customWeights = null) {
+      function computeAllMatchesUncached(customWeights = null) {
         const results = [];
         for (const lost of appState.lostItems) {
           for (const found of appState.foundItems) {
@@ -2336,6 +2460,24 @@
         }
         results.sort((a, b) => b.matchPercentage - a.matchPercentage);
         return results;
+      }
+
+      /**
+       * Returns every lost x found pair scored and sorted (highest first).
+       * Results are memoised until state is saved or weights change.
+       * Callers that re-sort must copy the array first.
+       */
+      function computeAllMatches(customWeights = null) {
+        if (customWeights) return computeAllMatchesUncached(customWeights);
+        const key = JSON.stringify([
+          appState.weights,
+          appState.lostItems.length,
+          appState.foundItems.length
+        ]);
+        if (matchCache.value && matchCache.key === key) return matchCache.value;
+        matchCache.key = key;
+        matchCache.value = computeAllMatchesUncached();
+        return matchCache.value;
       }
 
       async function hydrateMissingImageSignatures() {
@@ -2421,6 +2563,10 @@
         ];
       }
 
+      /**
+       * Scores claimant answers against the found item's private proofs.
+       * @returns {{evalScore:number, status:string, matchedTokens:number}}
+       */
       function evaluateClaimAnswers(foundItem, answersArray) {
         const priv = foundItem.privateVerification || {};
         const groundTruth = `${priv.secretColorOrDetail || ""} ${priv.hiddenMarking || ""} ${priv.privateNotes || ""} ${foundItem.characteristics || ""}`;
@@ -2438,8 +2584,8 @@
         const evalScore = Math.min(100, Math.round((0.45 * sim.score + 0.55 * Math.min(1, recallRatio)) * 100));
 
         let status = "Flagged for Admin Review";
-        if (evalScore >= 75) status = "Pending Review";
-        if (evalScore < 35) status = "Flagged for Admin Review";
+        if (evalScore >= THRESHOLDS.verificationAutoReview) status = "Pending Review";
+        if (evalScore < THRESHOLDS.verificationFlag) status = "Flagged for Admin Review";
 
         return { evalScore, status, matchedTokens: hits };
       }
@@ -2496,23 +2642,22 @@
         return best;
       }
 
+      /** Converts SVG map pixels to GPS by linear interpolation over the campus bounding box. */
       function coordsFromSvgPoint(svgX, svgY) {
-        // Linear interpolation over campus bounding box
-        const minLat = 37.4230, maxLat = 37.4320;
-        const minLng = -122.1765, maxLng = -122.1650;
-        const lng = minLng + (Math.max(0, Math.min(540, svgX)) / 540) * (maxLng - minLng);
-        const lat = maxLat - (Math.max(0, Math.min(320, svgY)) / 320) * (maxLat - minLat);
+        const { minLat, maxLat, minLng, maxLng, width, height } = MAP_BOUNDS;
+        const lng = minLng + (Math.max(0, Math.min(width, svgX)) / width) * (maxLng - minLng);
+        const lat = maxLat - (Math.max(0, Math.min(height, svgY)) / height) * (maxLat - minLat);
         return { lat: Number(lat.toFixed(5)), lng: Number(lng.toFixed(5)) };
       }
 
+      /** Converts GPS to SVG map pixels, clamped inside the drawable area. */
       function svgPointFromCoords(lat, lng) {
-        const minLat = 37.4230, maxLat = 37.4320;
-        const minLng = -122.1765, maxLng = -122.1650;
-        const x = ((lng - minLng) / (maxLng - minLng)) * 540;
-        const y = ((maxLat - lat) / (maxLat - minLat)) * 320;
+        const { minLat, maxLat, minLng, maxLng, width, height } = MAP_BOUNDS;
+        const x = ((lng - minLng) / (maxLng - minLng)) * width;
+        const y = ((maxLat - lat) / (maxLat - minLat)) * height;
         return {
-          x: Math.max(18, Math.min(522, Math.round(x))),
-          y: Math.max(18, Math.min(302, Math.round(y)))
+          x: Math.max(18, Math.min(width - 18, Math.round(x))),
+          y: Math.max(18, Math.min(height - 18, Math.round(y)))
         };
       }
 
@@ -2576,9 +2721,18 @@
         return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || paths.grid}</svg>`;
       }
 
+      function stopAgentSimulation() {
+        if (uiState.agentSimTimer) {
+          clearInterval(uiState.agentSimTimer);
+          uiState.agentSimTimer = null;
+        }
+      }
+
       function navigateTo(viewId, opts = {}) {
         if (opts.matchPairId) uiState.selectedMatchPairId = opts.matchPairId;
         if (opts.reportId) uiState.selectedReportId = opts.reportId;
+        // Prevent the agent simulation from re-rendering after the user leaves its page
+        if (viewId !== "agents") stopAgentSimulation();
         uiState.currentView = viewId;
         renderApp();
         closeMobileSidebar();
@@ -2713,8 +2867,8 @@
 
         svg.addEventListener("click", (e) => {
           const rect = svg.getBoundingClientRect();
-          const scaleX = 540 / rect.width;
-          const scaleY = 320 / rect.height;
+          const scaleX = MAP_BOUNDS.width / rect.width;
+          const scaleY = MAP_BOUNDS.height / rect.height;
           const sx = (e.clientX - rect.left) * scaleX;
           const sy = (e.clientY - rect.top) * scaleY;
           const { lat, lng } = coordsFromSvgPoint(sx, sy);
@@ -2812,16 +2966,14 @@
         const plotH = h - padT - padB;
         const stepX = trend.length > 1 ? plotW / (trend.length - 1) : plotW;
 
-        const lostPts = trend.map((t, i) => {
-          const x = padL + i * stepX;
-          const y = padT + plotH - (t.lost / maxY) * plotH;
-          return { x, y, val: t.lost, month: t.month };
-        });
-        const recPts = trend.map((t, i) => {
-          const x = padL + i * stepX;
-          const y = padT + plotH - (t.recovered / maxY) * plotH;
-          return { x, y, val: t.recovered, month: t.month };
-        });
+        const toPoints = (key) => trend.map((t, i) => ({
+          x: padL + i * stepX,
+          y: padT + plotH - (t[key] / maxY) * plotH,
+          val: t[key],
+          month: t.month
+        }));
+        const lostPts = toPoints("lost");
+        const recPts = toPoints("recovered");
 
         const toPath = pts => pts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
 
@@ -2831,8 +2983,8 @@
             <line x1="${padL}" y1="${h - padB}" x2="${w - padR}" y2="${h - padB}" stroke="rgba(148,163,184,0.25)"/>
             <path d="${toPath(lostPts)}" fill="none" stroke="#60a5fa" stroke-width="2.5"/>
             <path d="${toPath(recPts)}" fill="none" stroke="#10b981" stroke-width="2.5"/>
-            ${lostPts.map(p => `<circle cx="${p.x}" cy="${p.y}" r="3.5" fill="#60a5fa"><title>${p.month} Lost: ${p.val}</title></circle>`).join("")}
-            ${recPts.map(p => `<circle cx="${p.x}" cy="${p.y}" r="3.5" fill="#10b981"><title>${p.month} Recovered: ${p.val}</title></circle>`).join("")}
+            ${lostPts.map(p => `<circle cx="${p.x}" cy="${p.y}" r="3.5" fill="#60a5fa"><title>${escapeHtml(p.month)} Lost: ${p.val}</title></circle>`).join("")}
+            ${recPts.map(p => `<circle cx="${p.x}" cy="${p.y}" r="3.5" fill="#10b981"><title>${escapeHtml(p.month)} Recovered: ${p.val}</title></circle>`).join("")}
             ${lostPts.map(p => `<text x="${p.x}" y="${h - 10}" font-size="10" fill="#94a3b8" text-anchor="middle">${escapeHtml(p.month)}</text>`).join("")}
           </svg>
           <div class="flex-row muted" style="font-size:0.76rem;">
@@ -3076,9 +3228,9 @@
 
       function renderDashboardView() {
         const user = getCurrentUser();
-        const isAdminOrStaff = user && (user.role === "Admin" || user.role === "Staff");
+        const canManage = isReviewer(user);
         const matches = computeAllMatches();
-        const potentialMatches = matches.filter(m => m.matchPercentage >= 50);
+        const potentialMatches = matches.filter(m => m.matchPercentage >= THRESHOLDS.confidence.possible);
         const pendingClaims = appState.verificationClaims.filter(c => c.status !== "Verified" && c.status !== "Rejected");
         const recoveredCount = appState.lostItems.filter(i => i.status === "Successfully Recovered").length;
         const recoveryRate = appState.lostItems.length
@@ -3113,7 +3265,7 @@
           <div class="flex-between mb-2">
             <div>
               <h2 class="card-title" style="font-size:1.25rem;">
-                ${isAdminOrStaff ? `${escapeHtml(user.role)} Operations Dashboard` : "Student &amp; Campus Analytics Dashboard"}
+                ${canManage ? `${escapeHtml(user.role)} Operations Dashboard` : "Student &amp; Campus Analytics Dashboard"}
               </h2>
               <p class="card-subtitle">Real-time visibility across reports, AI matching, verification claims, and recovery metrics.</p>
             </div>
@@ -3226,7 +3378,7 @@
                 <h4 class="card-title mb-1">Lost Item Reports (${filteredLost.length})</h4>
                 <div class="table-wrap">
                   <table>
-                    <thead><tr><th>ID &amp; Item</th><th>Category &amp; Location</th><th>Date</th><th>Status</th>${isAdminOrStaff ? "<th>Actions</th>" : ""}</tr></thead>
+                    <thead><tr><th>ID &amp; Item</th><th>Category &amp; Location</th><th>Date</th><th>Status</th>${canManage ? "<th>Actions</th>" : ""}</tr></thead>
                     <tbody>
                       ${filteredLost.length ? filteredLost.map(item => `
                         <tr>
@@ -3237,7 +3389,7 @@
                           <td>${escapeHtml(item.category)}<br><span class="muted" style="font-size:0.78rem;">${escapeHtml(item.location)}</span></td>
                           <td>${escapeHtml(item.date)}</td>
                           <td><span class="badge ${getStatusBadgeClass(item.status)}">${escapeHtml(item.status)}</span></td>
-                          ${isAdminOrStaff ? `<td><button type="button" class="btn btn-sm btn-danger delete-record-btn" data-kind="lost" data-id="${escapeHtml(item.id)}">Delete</button></td>` : ""}
+                          ${canManage ? `<td><button type="button" class="btn btn-sm btn-danger delete-record-btn" data-kind="lost" data-id="${escapeHtml(item.id)}">Delete</button></td>` : ""}
                         </tr>
                       `).join("") : `<tr><td colspan="5" class="muted">No lost reports match current filters.</td></tr>`}
                     </tbody>
@@ -3249,7 +3401,7 @@
                 <h4 class="card-title mb-1">Found Item Listings — Public View (${filteredFound.length})</h4>
                 <div class="table-wrap">
                   <table>
-                    <thead><tr><th>ID &amp; Item</th><th>Category &amp; Location</th><th>Date</th><th>Status</th>${isAdminOrStaff ? "<th>Actions</th>" : ""}</tr></thead>
+                    <thead><tr><th>ID &amp; Item</th><th>Category &amp; Location</th><th>Date</th><th>Status</th>${canManage ? "<th>Actions</th>" : ""}</tr></thead>
                     <tbody>
                       ${filteredFound.length ? filteredFound.map(item => `
                         <tr>
@@ -3261,7 +3413,7 @@
                           <td>${escapeHtml(item.category)}<br><span class="muted" style="font-size:0.78rem;">${escapeHtml(item.location)}</span></td>
                           <td>${escapeHtml(item.date)}</td>
                           <td><span class="badge ${getStatusBadgeClass(item.status)}">${escapeHtml(item.status)}</span></td>
-                          ${isAdminOrStaff ? `<td><button type="button" class="btn btn-sm btn-danger delete-record-btn" data-kind="found" data-id="${escapeHtml(item.id)}">Delete</button></td>` : ""}
+                          ${canManage ? `<td><button type="button" class="btn btn-sm btn-danger delete-record-btn" data-kind="found" data-id="${escapeHtml(item.id)}">Delete</button></td>` : ""}
                         </tr>
                       `).join("") : `<tr><td colspan="5" class="muted">No found items match current filters.</td></tr>`}
                     </tbody>
@@ -3355,7 +3507,7 @@
                 </div>
                 <div class="form-group">
                   <label for="lost-date">Last Seen Date<span class="required-mark">*</span></label>
-                  <input id="lost-date" type="date" value="2026-12-10" required />
+                  <input id="lost-date" type="date" value="${todayISO()}" required />
                 </div>
                 <div class="form-group">
                   <label for="lost-time">Approximate Time<span class="required-mark">*</span></label>
@@ -3371,13 +3523,13 @@
                   <input id="lost-contact" type="text" value="${escapeHtml(defaultContact)}" placeholder="Email or phone number" required />
                 </div>
                 <div class="form-group full">
-                  <label for="lost-image-input">Upload Item Photograph (Optional / Recommended)</label>
+                  <label for="lost-image-input">Upload Item Photograph<span class="required-mark">*</span></label>
                   <div class="upload-zone">
                     <div class="upload-preview" id="lost-image-preview">
                       ${imgSrc ? `<img src="${imgSrc}" alt="Lost item uploaded preview" />` : `<span class="muted" style="font-size:0.75rem;text-align:center;">No Image</span>`}
                     </div>
                     <div style="flex:1;min-width:200px;">
-                      <input id="lost-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" />
+                      <input id="lost-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" required aria-required="true" />
                       <div class="field-hint mt-1">Processed locally via FileReader &amp; Canvas to extract an 8x8 dHash + RGB color signature.</div>
                     </div>
                   </div>
@@ -3452,7 +3604,7 @@
                 </div>
                 <div class="form-group">
                   <label for="found-date">Found Date<span class="required-mark">*</span></label>
-                  <input id="found-date" type="date" value="2026-12-10" required />
+                  <input id="found-date" type="date" value="${todayISO()}" required />
                 </div>
                 <div class="form-group">
                   <label for="found-time">Approximate Time<span class="required-mark">*</span></label>
@@ -3490,13 +3642,13 @@
                 </div>
 
                 <div class="form-group full">
-                  <label for="found-image-input">Upload Found-Item Photograph</label>
+                  <label for="found-image-input">Upload Found-Item Photograph<span class="required-mark">*</span></label>
                   <div class="upload-zone">
                     <div class="upload-preview" id="found-image-preview">
                       ${imgSrc ? `<img src="${imgSrc}" alt="Found item uploaded preview" />` : `<span class="muted" style="font-size:0.75rem;text-align:center;">No Image</span>`}
                     </div>
                     <div style="flex:1;min-width:200px;">
-                      <input id="found-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" />
+                      <input id="found-image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" required aria-required="true" />
                       <div class="field-hint mt-1">Images are processed client-side and matched via dHash + RGB histogram.</div>
                     </div>
                   </div>
@@ -3531,7 +3683,9 @@
       function renderMatchingView() {
         const w = appState.weights;
         const weightSum = Object.values(w).reduce((a, b) => a + Number(b || 0), 0);
-        let matches = computeAllMatches();
+        const allMatches = computeAllMatches();
+        // Copy before filtering/sorting so the memoised array is never mutated
+        let matches = [...allMatches];
 
         if (uiState.matchFilterTier !== "ALL") {
           matches = matches.filter(m => m.confidence === uiState.matchFilterTier);
@@ -3586,7 +3740,7 @@
               <div class="form-group">
                 <label for="match-filter-tier">Confidence Level</label>
                 <select id="match-filter-tier">
-                  <option value="ALL" ${uiState.matchFilterTier === "ALL" ? "selected" : ""}>All Match Tiers (${computeAllMatches().length})</option>
+                  <option value="ALL" ${uiState.matchFilterTier === "ALL" ? "selected" : ""}>All Match Tiers (${allMatches.length})</option>
                   <option value="High Potential Match" ${uiState.matchFilterTier === "High Potential Match" ? "selected" : ""}>High Potential Match (&ge;75%)</option>
                   <option value="Possible Match" ${uiState.matchFilterTier === "Possible Match" ? "selected" : ""}>Possible Match (50–74%)</option>
                   <option value="Low Similarity" ${uiState.matchFilterTier === "Low Similarity" ? "selected" : ""}>Low Similarity (&lt;50%)</option>
@@ -3716,9 +3870,9 @@
 
       function renderVerificationView() {
         const user = getCurrentUser();
-        const isReviewer = user && (user.role === "Admin" || user.role === "Staff");
-        const allMatches = computeAllMatches().filter(m => m.matchPercentage >= 45);
-        const activePair = allMatches.find(m => m.pairId === uiState.selectedMatchPairId) || allMatches[0] || null;
+        const canReview = isReviewer(user);
+        const verifiableMatches = computeAllMatches().filter(m => m.matchPercentage >= THRESHOLDS.verificationMinMatch);
+        const activePair = verifiableMatches.find(m => m.pairId === uiState.selectedMatchPairId) || verifiableMatches[0] || null;
         const questions = activePair ? generateVerificationQuestions(activePair.found) : [];
 
         return `
@@ -3743,7 +3897,7 @@
                   <div class="form-group mb-2">
                     <label for="ver-pair-select">Select Potential Match Pair</label>
                     <select id="ver-pair-select">
-                      ${allMatches.map(m => `
+                      ${verifiableMatches.map(m => `
                         <option value="${escapeHtml(m.pairId)}" ${m.pairId === activePair.pairId ? "selected" : ""}>
                           ${m.matchPercentage}% — ${escapeHtml(m.lost.itemName)} (${escapeHtml(m.lost.id)}) &harr; ${escapeHtml(m.found.id)}
                         </option>
@@ -3767,7 +3921,7 @@
               <div class="card-header">
                 <div>
                   <h2 class="card-title">Verification Claims Queue (${appState.verificationClaims.length})</h2>
-                  <p class="card-subtitle">${isReviewer ? "Admin/Staff View: Private found-item proofs unlocked for review." : "Sign in as Staff or Admin to review &amp; approve/reject claims."}</p>
+                  <p class="card-subtitle">${canReview ? "Admin/Staff View: Private found-item proofs unlocked for review." : "Sign in as Staff or Admin to review &amp; approve/reject claims."}</p>
                 </div>
               </div>
               <div style="display:flex;flex-direction:column;gap:12px;">
@@ -3792,7 +3946,7 @@
                           ${claim.answers.map((ans, i) => `<li><em>${escapeHtml(claim.questions[i] || "Detail")}:</em> ${escapeHtml(ans)}</li>`).join("")}
                         </ul>
                       </div>
-                      ${isReviewer && found && found.privateVerification ? `
+                      ${canReview && found && found.privateVerification ? `
                         <div class="alert-banner alert-info mt-1" style="padding:8px 10px;font-size:0.78rem;">
                           <div>
                             <strong>Private Found-Item Proof (Admin/Staff Only):</strong><br/>
@@ -3803,7 +3957,7 @@
                       ` : `
                         <div class="muted mt-1" style="font-size:0.76rem;">Private found-item verification proof is hidden from non-admin users.</div>
                       `}
-                      ${isReviewer && claim.status !== "Verified" && claim.status !== "Rejected" ? `
+                      ${canReview && claim.status !== "Verified" && claim.status !== "Rejected" ? `
                         <div class="flex-row mt-2">
                           <button type="button" class="btn btn-sm btn-success approve-claim-btn" data-id="${escapeHtml(claim.id)}">Approve Ownership</button>
                           <button type="button" class="btn btn-sm btn-danger reject-claim-btn" data-id="${escapeHtml(claim.id)}">Reject Claim</button>
@@ -4165,6 +4319,7 @@
             const safeSvg = createSampleItemSvgDataUrl("Test", "#000", "#111", "laptop", "TEST");
             assert(sanitizeImageSrc(safeSvg).startsWith("data:image/svg+xml"), "Safe data URL must pass");
             assert(sanitizeImageSrc("javascript:alert(1)") === "", "Unsafe javascript: URL must be blocked");
+            assert(sanitizeImageSrc("data:image/svg+xml;utf8,%E0%A4%A") === "", "Malformed data URL must be rejected without throwing");
             const simSelf = computeImageSignatureSimilarity(
               { dhash: "1".repeat(64), hist: [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0] },
               { dhash: "1".repeat(64), hist: [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0] }
@@ -4414,6 +4569,21 @@
           : (runtimeConfig.geminiMode === "proxy" ? "Gemini Proxy Mode" : "Gemini Session Mode");
       }
 
+      const VIEW_RENDERERS = {
+        landing: renderLandingView,
+        dashboard: renderDashboardView,
+        "report-lost": renderReportLostView,
+        "report-found": renderReportFoundView,
+        matching: renderMatchingView,
+        verification: renderVerificationView,
+        agents: renderAgentsView,
+        notifications: renderNotificationsView,
+        recovery: renderRecoveryView,
+        reports: renderReportsView,
+        auth: renderAuthView,
+        tests: renderTestsView
+      };
+
       function renderApp() {
         const activeEl = document.activeElement;
         const preserveFocusId = activeEl && activeEl.id && document.getElementById("main-content")?.contains(activeEl) ? activeEl.id : null;
@@ -4422,23 +4592,8 @@
 
         renderSidebarAndTopbar();
         const main = document.getElementById("main-content");
-        let html = "";
-        switch (uiState.currentView) {
-          case "landing": html = renderLandingView(); break;
-          case "dashboard": html = renderDashboardView(); break;
-          case "report-lost": html = renderReportLostView(); break;
-          case "report-found": html = renderReportFoundView(); break;
-          case "matching": html = renderMatchingView(); break;
-          case "verification": html = renderVerificationView(); break;
-          case "agents": html = renderAgentsView(); break;
-          case "notifications": html = renderNotificationsView(); break;
-          case "recovery": html = renderRecoveryView(); break;
-          case "reports": html = renderReportsView(); break;
-          case "auth": html = renderAuthView(); break;
-          case "tests": html = renderTestsView(); break;
-          default: html = renderLandingView();
-        }
-        main.innerHTML = `<div class="view-animate">${html}</div>`;
+        const renderView = VIEW_RENDERERS[uiState.currentView] || renderLandingView;
+        main.innerHTML = `<div class="view-animate">${renderView()}</div>`;
         bindViewEvents();
 
         if (preserveFocusId) {
@@ -4461,8 +4616,63 @@
         navigateTo("dashboard");
       }
 
-      function bindViewEvents() {
-        // Generic navigation buttons inside views & sidebar
+      /* ---------- Shared binding helpers (remove duplication between lost/found forms) ---------- */
+
+      /**
+       * Wires a file input to compress the image, extract its signature and update a preview.
+       * @param {string} inputId
+       * @param {string} previewId
+       * @param {"lostDraftImage"|"foundDraftImage"} stateKey
+       * @param {string} label  Human-readable noun used in messages
+       */
+      function bindImageUpload(inputId, previewId, stateKey, label) {
+        document.getElementById(inputId)?.addEventListener("change", async (e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          try {
+            const res = await readAndCompressImageFile(file);
+            uiState[stateKey] = { url: res.dataUrl, signature: res.signature };
+            const prev = document.getElementById(previewId);
+            if (prev) prev.innerHTML = `<img src="${sanitizeImageSrc(res.dataUrl)}" alt="${escapeHtml(label)} uploaded preview" />`;
+            showToast(`${label} image loaded and visual signature extracted.`, "success");
+          } catch (err) {
+            showToast(err.message, "danger");
+          }
+        });
+      }
+
+      /**
+       * Wires a campus map so clicks update UI state, the location input and the GPS readout.
+       * @param {string} mapId
+       * @param {"lostCoords"|"foundCoords"} stateKey
+       * @param {string} inputId
+       * @param {string} readoutId
+       * @param {string} label  e.g. "Lost" or "Found"
+       */
+      function bindMapPickerToForm(mapId, stateKey, inputId, readoutId, label) {
+        attachCampusMapPicker(mapId, (lat, lng, locationLabel) => {
+          uiState[stateKey] = { lat, lng, label: locationLabel };
+          const locInput = document.getElementById(inputId);
+          const readout = document.getElementById(readoutId);
+          if (locInput) locInput.value = locationLabel;
+          if (readout) readout.textContent = `GPS: ${lat}, ${lng}`;
+          showToast(`${label} location pinned: ${locationLabel}`, "info");
+        });
+      }
+
+      /** Reads trimmed values from a map of {key: elementId}. */
+      function readFormValues(fieldMap) {
+        const values = {};
+        for (const [key, id] of Object.entries(fieldMap)) {
+          const el = document.getElementById(id);
+          values[key] = el ? (el.type === "checkbox" ? el.checked : el.value.trim()) : "";
+        }
+        return values;
+      }
+
+      /* ---------- Per-view event binders ---------- */
+
+      function bindNavigationEvents() {
         document.querySelectorAll("[data-nav]").forEach(btn => {
           btn.addEventListener("click", () => navigateTo(btn.dataset.nav));
         });
@@ -4472,12 +4682,12 @@
           navigateTo("auth");
         });
 
-        // Demo Login Buttons
         document.querySelectorAll(".demo-login-btn").forEach(btn => {
           btn.addEventListener("click", () => performDemoLogin(btn.dataset.email));
         });
+      }
 
-        // Auth View Handlers
+      function bindAuthEvents() {
         document.getElementById("login-form")?.addEventListener("submit", (e) => {
           e.preventDefault();
           const email = document.getElementById("login-email").value.trim().toLowerCase();
@@ -4576,33 +4786,29 @@
             true
           );
         });
+      }
 
-        // Dashboard Search & Delete Handlers
+      function bindDashboardEvents() {
         const debouncedRender = debounce(() => renderApp(), 220);
         document.getElementById("dash-search-q")?.addEventListener("input", (e) => {
           uiState.searchFilters.query = e.target.value;
           debouncedRender();
         });
-        document.getElementById("dash-filter-cat")?.addEventListener("change", (e) => {
-          uiState.searchFilters.category = e.target.value;
-          renderApp();
-        });
-        document.getElementById("dash-filter-loc")?.addEventListener("change", (e) => {
-          uiState.searchFilters.location = e.target.value;
-          renderApp();
-        });
-        document.getElementById("dash-filter-status")?.addEventListener("change", (e) => {
-          uiState.searchFilters.status = e.target.value;
-          renderApp();
-        });
-        document.getElementById("dash-filter-from")?.addEventListener("change", (e) => {
-          uiState.searchFilters.dateFrom = e.target.value;
-          renderApp();
-        });
-        document.getElementById("dash-filter-to")?.addEventListener("change", (e) => {
-          uiState.searchFilters.dateTo = e.target.value;
-          renderApp();
-        });
+
+        const filterBindings = [
+          ["dash-filter-cat", "category"],
+          ["dash-filter-loc", "location"],
+          ["dash-filter-status", "status"],
+          ["dash-filter-from", "dateFrom"],
+          ["dash-filter-to", "dateTo"]
+        ];
+        for (const [elementId, filterKey] of filterBindings) {
+          document.getElementById(elementId)?.addEventListener("change", (e) => {
+            uiState.searchFilters[filterKey] = e.target.value;
+            renderApp();
+          });
+        }
+
         document.getElementById("clear-search-filters-btn")?.addEventListener("click", () => {
           uiState.searchFilters = { query: "", category: "ALL", location: "ALL", dateFrom: "", dateTo: "", status: "ALL" };
           renderApp();
@@ -4610,6 +4816,7 @@
 
         document.querySelectorAll(".delete-record-btn").forEach(btn => {
           btn.addEventListener("click", () => {
+            if (!requireReviewer()) return;
             const { kind, id } = btn.dataset;
             showConfirmModal(
               "Confirm Record Deletion",
@@ -4626,45 +4833,28 @@
             );
           });
         });
+      }
 
-        // Lost Report Form & Map Picker
-        attachCampusMapPicker("lost-picker-map", (lat, lng, label) => {
-          uiState.lostCoords = { lat, lng, label };
-          const locInput = document.getElementById("lost-location");
-          const readout = document.getElementById("lost-coords-readout");
-          if (locInput) locInput.value = label;
-          if (readout) readout.textContent = `GPS: ${lat}, ${lng}`;
-          showToast(`Lost location pinned: ${label}`, "info");
-        });
-
-        document.getElementById("lost-image-input")?.addEventListener("change", async (e) => {
-          const file = e.target.files?.[0];
-          if (!file) return;
-          try {
-            const res = await readAndCompressImageFile(file);
-            uiState.lostDraftImage = { url: res.dataUrl, signature: res.signature };
-            const prev = document.getElementById("lost-image-preview");
-            if (prev) prev.innerHTML = `<img src="${sanitizeImageSrc(res.dataUrl)}" alt="Lost item uploaded preview" />`;
-            showToast("Lost item image loaded and visual signature extracted.", "success");
-          } catch (err) {
-            showToast(err.message, "danger");
-          }
-        });
+      function bindLostReportEvents() {
+        bindMapPickerToForm("lost-picker-map", "lostCoords", "lost-location", "lost-coords-readout", "Lost");
+        bindImageUpload("lost-image-input", "lost-image-preview", "lostDraftImage", "Lost item");
 
         document.getElementById("lost-item-form")?.addEventListener("submit", (e) => {
           e.preventDefault();
-          const itemName = document.getElementById("lost-name").value.trim();
-          const category = document.getElementById("lost-category").value;
-          const description = document.getElementById("lost-desc").value.trim();
-          const characteristics = document.getElementById("lost-chars").value.trim();
-          const date = document.getElementById("lost-date").value;
-          const time = document.getElementById("lost-time").value;
-          const location = document.getElementById("lost-location").value.trim();
-          const contact = document.getElementById("lost-contact").value.trim();
+          const v = readFormValues({
+            itemName: "lost-name", category: "lost-category", description: "lost-desc",
+            characteristics: "lost-chars", date: "lost-date", time: "lost-time",
+            location: "lost-location", contact: "lost-contact"
+          });
           const errEl = document.getElementById("lost-form-error");
 
-          if (!itemName || !category || !description || !characteristics || !date || !time || !location || !contact) {
+          if (Object.values(v).some(val => !val)) {
             errEl.textContent = "Please complete all required fields before submitting.";
+            return;
+          }
+          if (!sanitizeImageSrc(uiState.lostDraftImage.url)) {
+            errEl.textContent = "A photograph of the item is required. Please upload a PNG, JPG, WEBP or GIF image.";
+            document.getElementById("lost-image-input")?.focus();
             return;
           }
 
@@ -4674,10 +4864,9 @@
             id: newId,
             reporterId: user ? user.id : "GUEST",
             reporterName: user ? user.name : "Campus Guest",
-            itemName, category, description, characteristics, date, time, location,
+            ...v,
             lat: uiState.lostCoords.lat, lng: uiState.lostCoords.lng,
-            contact,
-            imageUrl: uiState.lostDraftImage.url || createSampleItemSvgDataUrl(itemName, "#1e293b", "#3b82f6", "bag", `LOST: ${itemName.slice(0, 18)}`),
+            imageUrl: uiState.lostDraftImage.url,
             imageSignature: uiState.lostDraftImage.signature,
             status: "Lost",
             createdAt: new Date().toISOString()
@@ -4685,19 +4874,20 @@
           appState.lostItems.unshift(newLost);
           uiState.lostDraftImage = { url: "", signature: null };
 
-          dispatchAgentEvent("agent-lost", `Indexed ${newId} (${category})`, `Categorized lost report ${newId}`, 1);
+          dispatchAgentEvent("agent-lost", `Indexed ${newId} (${v.category})`, `Categorized lost report ${newId}`, 1);
 
           // Automatically scan found items for immediate high/possible matches
           const topMatch = appState.foundItems
             .map(f => evaluatePairMatch(newLost, f))
             .sort((a, b) => b.matchPercentage - a.matchPercentage)[0];
+          const hasMatch = Boolean(topMatch) && topMatch.matchPercentage >= THRESHOLDS.confidence.possible;
 
-          if (topMatch && topMatch.matchPercentage >= 50) {
+          if (hasMatch) {
             newLost.status = "Potential Match";
             dispatchAgentEvent("agent-matching", `Matched ${newId} with ${topMatch.found.id} (${topMatch.matchPercentage}%)`, `Found ${topMatch.matchPercentage}% match`, 3);
             pushNotification(
               "match",
-              `Match Found for ${itemName} (${topMatch.matchPercentage}%)`,
+              `Match Found for ${v.itemName} (${topMatch.matchPercentage}%)`,
               `${newId} matched ${topMatch.found.id}. Complete Ownership Verification to claim.`,
               "matching"
             );
@@ -4706,63 +4896,45 @@
           saveState();
           hydrateMissingImageSignatures();
           showToast(`Lost Report ${newId} submitted successfully!`, "success");
-          navigateTo(topMatch && topMatch.matchPercentage >= 50 ? "matching" : "dashboard");
+          navigateTo(hasMatch ? "matching" : "dashboard");
         });
+      }
 
-        // Found Report Form & Map Picker
-        attachCampusMapPicker("found-picker-map", (lat, lng, label) => {
-          uiState.foundCoords = { lat, lng, label };
-          const locInput = document.getElementById("found-location");
-          const readout = document.getElementById("found-coords-readout");
-          if (locInput) locInput.value = label;
-          if (readout) readout.textContent = `GPS: ${lat}, ${lng}`;
-          showToast(`Found location pinned: ${label}`, "info");
-        });
-
-        document.getElementById("found-image-input")?.addEventListener("change", async (e) => {
-          const file = e.target.files?.[0];
-          if (!file) return;
-          try {
-            const res = await readAndCompressImageFile(file);
-            uiState.foundDraftImage = { url: res.dataUrl, signature: res.signature };
-            const prev = document.getElementById("found-image-preview");
-            if (prev) prev.innerHTML = `<img src="${sanitizeImageSrc(res.dataUrl)}" alt="Found item uploaded preview" />`;
-            showToast("Found item image loaded and visual signature extracted.", "success");
-          } catch (err) {
-            showToast(err.message, "danger");
-          }
-        });
+      function bindFoundReportEvents() {
+        bindMapPickerToForm("found-picker-map", "foundCoords", "found-location", "found-coords-readout", "Found");
+        bindImageUpload("found-image-input", "found-image-preview", "foundDraftImage", "Found item");
 
         document.getElementById("found-item-form")?.addEventListener("submit", (e) => {
           e.preventDefault();
-          const itemName = document.getElementById("found-name").value.trim();
-          const category = document.getElementById("found-category").value;
-          const description = document.getElementById("found-desc").value.trim();
-          const characteristics = document.getElementById("found-chars").value.trim();
-          const date = document.getElementById("found-date").value;
-          const time = document.getElementById("found-time").value;
-          const location = document.getElementById("found-location").value.trim();
-          const contact = document.getElementById("found-contact").value.trim();
+          const v = readFormValues({
+            itemName: "found-name", category: "found-category", description: "found-desc",
+            characteristics: "found-chars", date: "found-date", time: "found-time",
+            location: "found-location", contact: "found-contact",
+            privColor: "found-priv-color", privMarking: "found-priv-marking"
+          });
           const hideSensitive = document.getElementById("found-hide-sensitive").checked;
-          const privColor = document.getElementById("found-priv-color").value.trim();
-          const privMarking = document.getElementById("found-priv-marking").value.trim();
           const errEl = document.getElementById("found-form-error");
 
-          if (!itemName || !category || !description || !characteristics || !date || !time || !location || !contact || !privColor || !privMarking) {
+          if (Object.values(v).some(val => !val)) {
             errEl.textContent = "Please complete all public and private verification fields.";
             return;
           }
+          if (!sanitizeImageSrc(uiState.foundDraftImage.url)) {
+            errEl.textContent = "A photograph of the found item is required. Please upload a PNG, JPG, WEBP or GIF image.";
+            document.getElementById("found-image-input")?.focus();
+            return;
+          }
 
+          const { privColor, privMarking, ...publicFields } = v;
           const user = getCurrentUser();
           const newId = generateReportId("FOUND");
           const newFound = {
             id: newId,
             reporterId: user ? user.id : "GUEST",
             reporterName: user ? user.name : "Finder",
-            itemName, category, description, characteristics, date, time, location,
+            ...publicFields,
             lat: uiState.foundCoords.lat, lng: uiState.foundCoords.lng,
-            contact,
-            imageUrl: uiState.foundDraftImage.url || createSampleItemSvgDataUrl(itemName, "#0f172a", "#10b981", "bag", `FOUND: ${itemName.slice(0, 17)}`),
+            imageUrl: uiState.foundDraftImage.url,
             imageSignature: uiState.foundDraftImage.signature,
             hideSensitive,
             privateVerification: {
@@ -4783,7 +4955,7 @@
             .map(l => evaluatePairMatch(l, newFound))
             .sort((a, b) => b.matchPercentage - a.matchPercentage)[0];
 
-          if (topMatch && topMatch.matchPercentage >= 50) {
+          if (topMatch && topMatch.matchPercentage >= THRESHOLDS.confidence.possible) {
             newFound.status = "Potential Match";
             dispatchAgentEvent("agent-matching", `Matched ${topMatch.lost.id} with ${newId} (${topMatch.matchPercentage}%)`, `Scored ${topMatch.matchPercentage}% match`, 3);
             pushNotification(
@@ -4799,8 +4971,9 @@
           showToast(`Found Submission ${newId} recorded (private details hidden)!`, "success");
           navigateTo("matching");
         });
+      }
 
-        // Matching View Handlers
+      function bindMatchingEvents() {
         document.querySelectorAll(".weight-input").forEach(inp => {
           inp.addEventListener("input", () => {
             appState.weights[inp.dataset.key] = Math.max(0, Math.min(100, Number(inp.value) || 0));
@@ -4815,10 +4988,9 @@
 
         document.getElementById("normalize-weights-btn")?.addEventListener("click", () => {
           const norm = getNormalizedWeights(appState.weights);
-          const keys = Object.keys(norm);
           let running = 0;
-          keys.forEach((k, idx) => {
-            if (idx === keys.length - 1) {
+          WEIGHT_KEYS.forEach((k, idx) => {
+            if (idx === WEIGHT_KEYS.length - 1) {
               appState.weights[k] = Math.max(0, 100 - running);
             } else {
               const rounded = Math.round(norm[k]);
@@ -4839,18 +5011,17 @@
           showToast("Default scoring weights restored.", "info");
         });
 
-        document.getElementById("match-filter-tier")?.addEventListener("change", (e) => {
-          uiState.matchFilterTier = e.target.value;
-          renderApp();
-        });
-        document.getElementById("match-filter-cat")?.addEventListener("change", (e) => {
-          uiState.matchFilterCategory = e.target.value;
-          renderApp();
-        });
-        document.getElementById("match-sort-by")?.addEventListener("change", (e) => {
-          uiState.matchSortBy = e.target.value;
-          renderApp();
-        });
+        const matchFilterBindings = [
+          ["match-filter-tier", "matchFilterTier"],
+          ["match-filter-cat", "matchFilterCategory"],
+          ["match-sort-by", "matchSortBy"]
+        ];
+        for (const [elementId, stateKey] of matchFilterBindings) {
+          document.getElementById(elementId)?.addEventListener("change", (e) => {
+            uiState[stateKey] = e.target.value;
+            renderApp();
+          });
+        }
 
         document.querySelectorAll(".verify-pair-btn").forEach(btn => {
           btn.addEventListener("click", () => navigateTo("verification", { matchPairId: btn.dataset.pair }));
@@ -4876,8 +5047,9 @@
             }
           });
         });
+      }
 
-        // Verification View Handlers
+      function bindVerificationEvents() {
         document.getElementById("ver-pair-select")?.addEventListener("change", (e) => {
           uiState.selectedMatchPairId = e.target.value;
           renderApp();
@@ -4888,8 +5060,7 @@
           const pairId = document.getElementById("ver-pair-select").value;
           const pair = computeAllMatches().find(m => m.pairId === pairId);
           if (!pair) return;
-          const answerInputs = Array.from(document.querySelectorAll(".ver-answer-input"));
-          const answers = answerInputs.map(inp => inp.value.trim());
+          const answers = Array.from(document.querySelectorAll(".ver-answer-input")).map(inp => inp.value.trim());
           const errEl = document.getElementById("ver-form-error");
           if (answers.some(a => !a)) {
             errEl.textContent = "Please answer all verification questions.";
@@ -4937,12 +5108,13 @@
 
         document.querySelectorAll(".approve-claim-btn").forEach(btn => {
           btn.addEventListener("click", () => {
+            if (!requireReviewer()) return;
             const claim = appState.verificationClaims.find(c => c.id === btn.dataset.id);
             if (!claim) return;
             const user = getCurrentUser();
             claim.status = "Verified";
             claim.reviewedAt = new Date().toISOString();
-            claim.reviewedBy = user ? user.name : "Administrator";
+            claim.reviewedBy = user.name;
             claim.adminNote = "Approved by reviewer after private proof check.";
 
             const lost = appState.lostItems.find(l => l.id === claim.lostId);
@@ -4959,7 +5131,7 @@
                 itemName: lost ? lost.itemName : claim.lostId,
                 category: lost ? lost.category : "Other Items",
                 ownerName: claim.claimantName,
-                coordinatorName: user ? user.name : "Campus Staff",
+                coordinatorName: user.name,
                 matchScore: claim.matchScore,
                 matchExplanation: `Approved claim ${claim.id} (${claim.aiEvaluationScore}% verification alignment) on ${claim.matchScore}% match.`,
                 verificationStatus: "Verified",
@@ -4982,6 +5154,7 @@
 
         document.querySelectorAll(".reject-claim-btn").forEach(btn => {
           btn.addEventListener("click", () => {
+            if (!requireReviewer()) return;
             const claim = appState.verificationClaims.find(c => c.id === btn.dataset.id);
             if (!claim) return;
             showConfirmModal(
@@ -5003,16 +5176,16 @@
             );
           });
         });
+      }
 
-        // Multi-Agent Pipeline Simulator
+      function bindAgentEvents() {
         document.getElementById("run-agent-sim-btn")?.addEventListener("click", () => {
-          if (uiState.agentSimTimer) clearInterval(uiState.agentSimTimer);
+          stopAgentSimulation();
           let step = 0;
           appState.pipelineStage = 1;
           const runStep = () => {
             if (step >= AGENT_DEFINITIONS.length) {
-              clearInterval(uiState.agentSimTimer);
-              uiState.agentSimTimer = null;
+              stopAgentSimulation();
               showToast("6-Agent workflow simulation complete!", "success");
               return;
             }
@@ -5030,8 +5203,9 @@
           runStep();
           uiState.agentSimTimer = setInterval(runStep, 650);
         });
+      }
 
-        // Notification Center Handlers
+      function bindNotificationEvents() {
         document.querySelectorAll(".notif-filter-btn").forEach(btn => {
           btn.addEventListener("click", () => {
             uiState.notificationFilter = btn.dataset.filter;
@@ -5054,26 +5228,30 @@
           renderApp();
           showToast("All notifications marked as read.", "info");
         });
+      }
 
-        // Recovery Management Handlers
+      /** Applies a recovery status to a record and its linked lost/found items. */
+      function applyRecoveryStatus(rec, status) {
+        rec.recoveryStatus = status;
+        if (status === "Successfully Recovered" && !rec.recoveredAt) {
+          rec.recoveredAt = new Date().toISOString();
+        }
+        const lost = appState.lostItems.find(l => l.id === rec.lostId);
+        const found = appState.foundItems.find(f => f.id === rec.foundId);
+        if (lost) lost.status = status;
+        if (found) found.status = status;
+      }
+
+      function bindRecoveryEvents() {
         document.querySelectorAll(".save-recovery-btn").forEach(btn => {
           btn.addEventListener("click", () => {
             const id = btn.dataset.id;
             const rec = appState.recoveryRecords.find(r => r.id === id);
             if (!rec) return;
             const status = document.getElementById(`rec-status-${id}`).value;
-            const loc = document.getElementById(`rec-loc-${id}`).value.trim();
-            const notes = document.getElementById(`rec-notes-${id}`).value.trim();
-            rec.recoveryStatus = status;
-            rec.handoverLocation = loc;
-            rec.handoverNotes = notes;
-            if (status === "Successfully Recovered" && !rec.recoveredAt) {
-              rec.recoveredAt = new Date().toISOString();
-            }
-            const lost = appState.lostItems.find(l => l.id === rec.lostId);
-            const found = appState.foundItems.find(f => f.id === rec.foundId);
-            if (lost) lost.status = status;
-            if (found) found.status = status;
+            rec.handoverLocation = document.getElementById(`rec-loc-${id}`).value.trim();
+            rec.handoverNotes = document.getElementById(`rec-notes-${id}`).value.trim();
+            applyRecoveryStatus(rec, status);
             dispatchAgentEvent("agent-recovery", `Updated ${rec.id} to "${status}"`, `Saved handover status for ${rec.itemName}`, 6);
             saveState();
             renderApp();
@@ -5085,12 +5263,8 @@
           btn.addEventListener("click", () => {
             const rec = appState.recoveryRecords.find(r => r.id === btn.dataset.id);
             if (!rec) return;
-            rec.recoveryStatus = "Successfully Recovered";
             rec.recoveredAt = new Date().toISOString();
-            const lost = appState.lostItems.find(l => l.id === rec.lostId);
-            const found = appState.foundItems.find(f => f.id === rec.foundId);
-            if (lost) lost.status = "Successfully Recovered";
-            if (found) found.status = "Successfully Recovered";
+            applyRecoveryStatus(rec, "Successfully Recovered");
             dispatchAgentEvent("agent-recovery", `Completed handover for ${rec.itemName}`, `Marked ${rec.id} Successfully Recovered`, 6);
             pushNotification("recovery", `Item Recovered: ${rec.itemName}`, `${rec.id} handover finalized.`, "reports");
             saveState();
@@ -5102,8 +5276,9 @@
         document.querySelectorAll(".open-report-btn").forEach(btn => {
           btn.addEventListener("click", () => navigateTo("reports", { reportId: btn.dataset.id }));
         });
+      }
 
-        // Reports View Handlers
+      function bindReportEvents() {
         document.getElementById("report-select")?.addEventListener("change", (e) => {
           uiState.selectedReportId = e.target.value;
           renderApp();
@@ -5125,13 +5300,30 @@
           URL.revokeObjectURL(url);
           showToast(`Downloaded ${rec.id}-recovery-report.json`, "success");
         });
+      }
 
-        // Automated Test Suite Handler
+      function bindTestEvents() {
         document.getElementById("run-all-tests-btn")?.addEventListener("click", () => {
           const rep = runAutomatedTestSuite();
           renderApp();
           showToast(`Tests completed: ${rep.passed}/${rep.total} passed`, rep.failed === 0 ? "success" : "danger");
         });
+      }
+
+      /** Attaches listeners for whichever elements exist in the freshly rendered view. */
+      function bindViewEvents() {
+        bindNavigationEvents();
+        bindAuthEvents();
+        bindDashboardEvents();
+        bindLostReportEvents();
+        bindFoundReportEvents();
+        bindMatchingEvents();
+        bindVerificationEvents();
+        bindAgentEvents();
+        bindNotificationEvents();
+        bindRecoveryEvents();
+        bindReportEvents();
+        bindTestEvents();
       }
 
       /* ======================================================================
@@ -5151,7 +5343,7 @@
         document.getElementById("topbar-auth-btn")?.addEventListener("click", () => navigateTo("auth"));
         document.getElementById("open-google-settings-btn")?.addEventListener("click", openGoogleServicesModal);
 
-        // Run automated test suite once quietly on startup? Better only on demand or hydrate images first:
+        // Hydrate image signatures first so the initial match scores are accurate
         hydrateMissingImageSignatures().then(() => {
           renderApp();
         });
